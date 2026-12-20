@@ -1,6 +1,10 @@
-# Hexon — Compact Mobile-First AI Language Model (PyTorch + GGUF v3)
+# Hexon 4 — Adaptive, Verifiable Inference for Compact Language Models
 
-**Hexon** is a lightweight, decoder-only Transformer language model engineered in **PyTorch** specifically for **on-device mobile inference** (Android, iOS, and edge devices).
+**Hexon 4** adds an inference-time reasoning and verification layer to the existing compact PyTorch/GGUF model runtime. It adaptively spends extra generation compute on harder prompts, checks answer steps with deterministic validators, and can run counterexample-guided repair against user-supplied Python tests. These runtime controls do not enlarge or retrain the shipped model weights.
+
+> **Capability note:** a small local model cannot acquire frontier-level reasoning just from an orchestration layer. The process verifier here is a transparent rule-based PRM *proxy*, not a learned reward model; private-planning instructions are prompting, not a true latent scratchpad/Quiet-STaR-trained model. The checks improve observability and catch some known failure modes, but do not prove factual correctness. See the Hexon 4 reasoning section below for scope and limitations.
+
+**Hexon** remains a lightweight, decoder-only Transformer language model engineered in **PyTorch** specifically for **on-device mobile inference** (Android, iOS, and edge devices).
 
 By design, **Hexon never trains on the mobile device**:
 1. **Common Crawl Data Curation Pipeline (`hexon/curation.py`):** Pulls a targeted subset of Common Crawl WARC/WET/JSONL dumps (`data/raw_cc/`) and cleans them through a 7-stage curation pipeline (URL/domain filtering, HTML & boilerplate removal, Unicode NFKC normalization, FineWeb/Gopher quality heuristics, English language detection, PII redaction, and SHA-1 paragraph/document deduplication) into `data/curated/common_crawl_curated.jsonl`.
@@ -9,6 +13,32 @@ By design, **Hexon never trains on the mobile device**:
 4. **100% Native `llama.cpp` GGUF v3 & PyTorch Mobile Export:** Models are exported to standalone **GGUF v3** files (`F16`, `Q8_0`, `Q4_0`) with interleaved RoPE (`GGML_ROPE_TYPE_NORMAL`), SentencePiece `▁` (`\u2581`) BPE merge scores (`llm_tokenizer_spm`), `USER_DEFINED` special role markers, and ChatML (`<|im_start|>`, `<|im_end|>`) templates, plus **PyTorch Mobile** artifacts (TorchScript `.pt` and dynamic `INT8` `.pt`).
 
 ---
+
+## Hexon 4 reasoning and verification runtime
+
+The runtime layers four bounded mechanisms over the same weights:
+
+- **Step-level verification (PRM-style):** response units receive inspectable scores and issue lists. The built-in verifier safely checks simple arithmetic equalities, Python syntax in fenced blocks, basic SQL structure, and incomplete-work markers. It is a deterministic rules engine—not a learned PRM, formal proof system, or general semantic judge. `reasoning.verifier` and `reasoning.process_score` in each inference result expose that distinction and the evidence.
+- **Adaptive test-time compute:** `reasoning_effort="auto"` uses one greedy generation for ordinary prompts and up to three rollouts for prompts identified as code, SQL, logic, math, or otherwise multi-step. Medium/high effort allows additional rollouts on hard prompts. Each candidate is ranked by step-check results and a small completeness/length heuristic; hard tasks get more inference time without changing model weights.
+- **Private-plan prompting:** difficult requests receive a brief instruction to plan and check edge cases privately, then answer concisely. This is only an inference-time prompt convention; the model may not reliably follow it and it is not an actual latent scratchpad or Quiet-STaR-trained capability.
+- **Counterexample-guided repair (CEGIS):** callers can provide Python assertion snippets. Hexon generates a candidate, executes the supplied checks in a resource-limited child process, and, on failure, feeds the failure output back for up to three bounded repairs. This finds counterexamples only in the supplied checks; it cannot establish correctness. The subprocess is **not a hardened security sandbox**. Use only with code and tests you are willing to execute locally. The HTTP playground deliberately does not accept executable test snippets.
+
+Example:
+
+```bash
+# Adaptive compute is the default; use --reasoning-effort high to increase the cap.
+hexon generate --model exports/hexon-code.gguf \
+  --prompt "Write Python code to check whether a number is prime" \
+  --reasoning-effort auto
+
+# Each JSON string is appended as a Python assertion after the candidate.
+printf '["assert is_prime(2)", "assert not is_prime(9)"]' > /tmp/prime-tests.json
+hexon generate --model exports/hexon-code.gguf \
+  --prompt "Write a Python function named is_prime" \
+  --verification-tests /tmp/prime-tests.json
+```
+
+`compute_tokens` counts generated tokens across all rollouts/repair attempts; `tokens_generated` is the selected final candidate's length. Inference latency therefore includes all allocated test-time work. The verifier report is returned even when no extra rollout was needed.
 
 ## Architecture Highlights
 

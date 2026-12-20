@@ -132,6 +132,11 @@ def cmd_generate(args: argparse.Namespace) -> None:
         temperature=args.temperature,
         use_rag=args.rag,
         rag_top_k=args.top_k,
+        reasoning_effort=args.reasoning_effort,
+        verification_tests=(
+            json.loads(Path(args.verification_tests).read_text(encoding="utf-8"))
+            if args.verification_tests else None
+        ),
     )
     print(json.dumps(result, indent=2))
 
@@ -321,6 +326,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_gen.add_argument("--temperature", type=float, default=0.0)
     p_gen.add_argument("--rag", action="store_true", help="Enable ChromaDB RAG retrieval")
     p_gen.add_argument("--top-k", type=int, default=3, help="Number of ChromaDB chunks to retrieve")
+    p_gen.add_argument("--reasoning-effort", choices=("auto", "low", "medium", "high"), default="auto",
+                       help="Adaptive inference-time compute budget (auto scales only on harder prompts)")
+    p_gen.add_argument("--verification-tests", default=None,
+                       help="Optional JSON array of Python assertion snippets for CEGIS repair (executes code locally)")
     p_gen.set_defaults(func=cmd_generate)
 
     p_rag = sub.add_parser("rag", help="Query or ingest into the ChromaDB RAG knowledge base")

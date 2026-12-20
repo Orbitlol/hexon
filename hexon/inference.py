@@ -16,8 +16,10 @@ from typing import Any, Dict, List, Optional, Sequence
 
 import torch
 
+from .cegis import check_python_candidate
 from .gguf_runtime import GGUFReader
 from .model import HexonForCausalLM
+from .reasoning import plan_reasoning, rank_response
 from .tokenizer import HexonTokenizer
 from .train import load_hexon_checkpoint
 
@@ -118,6 +120,9 @@ class HexonMobileEngine:
         remember_turn: bool = False,
         no_repeat_ngram_size: Optional[int] = None,
         rag_boost: float = 0.0,
+        reasoning_effort: str = "auto",
+        verification_tests: Optional[Sequence[str]] = None,
+        cegis_max_iterations: int = 2,
     ) -> Dict[str, Any]:
         """
         Generate an assistant response to a user message with ChromaDB RAG grounding
@@ -160,44 +165,84 @@ class HexonMobileEngine:
                         self.tokenizer.encode(prev_text, add_bos=False, add_eos=False)
                     )
 
-        messages: List[Dict[str, str]] = []
-        if system_prompt:
-            messages.append({"role": "system", "content": system_prompt})
-        for msg in active_history[-4:]:
-            if msg.get("role") in ("user", "assistant"):
-                messages.append({"role": msg["role"], "content": msg["content"]})
-        messages.append({"role": "user", "content": effective_prompt})
-
-        formatted = self.tokenizer.apply_chat_template(
-            messages, add_generation_prompt=True
-        )
-        prompt_ids = self.tokenizer.encode(formatted, add_bos=True, add_eos=False)
-        input_tensor = torch.tensor([prompt_ids], dtype=torch.long)
-
+        reasoning_plan = plan_reasoning(user_prompt, reasoning_effort)
         rag_token_ids = self._extract_rag_grounding_ids(retrieved_chunks) if (use_rag and is_large_model) else []
+        private_plan_note = (
+            "Before answering, silently check the goal, key assumptions, and likely edge cases. "
+            "Do not reveal private scratch work; provide only the useful concise answer."
+            if reasoning_plan.private_plan else ""
+        )
+        base_system = "\n\n".join(x for x in (system_prompt, private_plan_note) if x)
+
+        def generate_once(prompt_text: str, sample_temperature: float) -> tuple[str, List[int]]:
+            messages: List[Dict[str, str]] = []
+            if base_system:
+                messages.append({"role": "system", "content": base_system})
+            for msg in active_history[-4:]:
+                if msg.get("role") in ("user", "assistant"):
+                    messages.append({"role": msg["role"], "content": msg["content"]})
+            messages.append({"role": "user", "content": prompt_text})
+            formatted = self.tokenizer.apply_chat_template(messages, add_generation_prompt=True)
+            prompt_ids = self.tokenizer.encode(formatted, add_bos=True, add_eos=False)
+            input_tensor = torch.tensor([prompt_ids], dtype=torch.long)
+            output_tensor = self.model.generate(
+                input_ids=input_tensor,
+                max_new_tokens=max_new_tokens,
+                temperature=sample_temperature,
+                top_k=top_k,
+                top_p=top_p,
+                repetition_penalty=repetition_penalty,
+                eos_token_id=self.tokenizer.eos_token_id,
+                no_repeat_ngram_size=no_repeat_ngram_size,
+                ban_copy_sequences=ban_copy_sequences,
+                rag_token_ids=rag_token_ids,
+                rag_boost=rag_boost if rag_token_ids else 0.0,
+                generated_only_repetition_penalty=is_large_model,
+            )
+            ids = output_tensor[0, len(prompt_ids):].tolist()
+            if self.tokenizer.eos_token_id in ids:
+                ids = ids[:ids.index(self.tokenizer.eos_token_id)]
+            return self.tokenizer.decode(ids, skip_special_tokens=True).strip(), ids
 
         t0 = time.perf_counter()
-        output_tensor = self.model.generate(
-            input_ids=input_tensor,
-            max_new_tokens=max_new_tokens,
-            temperature=temperature,
-            top_k=top_k,
-            top_p=top_p,
-            repetition_penalty=repetition_penalty,
-            eos_token_id=self.tokenizer.eos_token_id,
-            no_repeat_ngram_size=no_repeat_ngram_size,
-            ban_copy_sequences=ban_copy_sequences,
-            rag_token_ids=rag_token_ids,
-            rag_boost=rag_boost if rag_token_ids else 0.0,
-            generated_only_repetition_penalty=is_large_model,
-        )
+        compute_tokens = 0
+        selected_text = ""
+        new_ids: List[int] = []
+        selected_quality: Dict[str, Any] = {}
+        cegis_result: Optional[Dict[str, Any]] = None
+        cegis_rounds = 0
+        tests = list(verification_tests or [])
+        max_repairs = max(0, min(int(cegis_max_iterations), 3)) if tests else 0
+
+        for repair_round in range(max_repairs + 1):
+            candidates = []
+            rollout_count = reasoning_plan.rollouts if repair_round == 0 else 1
+            candidate_prompt = effective_prompt
+            if repair_round and cegis_result:
+                candidate_prompt += (
+                    "\n\nThe previous implementation failed these supplied tests. Fix the candidate, "
+                    "preserve the requested interface, and return the complete corrected Python code.\n"
+                    f"Counterexample/checker output:\n{cegis_result['counterexample']}"
+                )
+            for rollout in range(rollout_count):
+                sample_temp = temperature
+                if rollout > 0 and sample_temp <= 1e-5:
+                    sample_temp = 0.7
+                text, ids = generate_once(candidate_prompt, sample_temp)
+                compute_tokens += len(ids)
+                quality = rank_response(text, reasoning_plan.task_type)
+                candidates.append((quality["score"], text, ids, quality))
+                # At zero temperature the first candidate is the greedy baseline;
+                # later candidates only replace it when verification scores improve.
+            _, selected_text, new_ids, selected_quality = max(candidates, key=lambda item: item[0])
+            if not tests:
+                break
+            cegis_result = check_python_candidate(selected_text, tests)
+            cegis_rounds = repair_round + 1
+            if cegis_result["passed"]:
+                break
         elapsed = time.perf_counter() - t0
-
-        new_ids = output_tensor[0, len(prompt_ids) :].tolist()
-        if self.tokenizer.eos_token_id in new_ids:
-            new_ids = new_ids[: new_ids.index(self.tokenizer.eos_token_id)]
-
-        response_text = self.tokenizer.decode(new_ids, skip_special_tokens=True).strip()
+        response_text = selected_text
         # If the model completed a fenced code block (```...```) and then got cut off
         # starting a second unclosed code block or trailing partial line, trim cleanly
         if is_large_model and response_text.count("```") >= 2:
@@ -239,6 +284,16 @@ class HexonMobileEngine:
             "prompt": user_prompt,
             "response": response_text,
             "tokens_generated": len(new_ids),
+            "compute_tokens": compute_tokens,
+            "reasoning": {
+                "difficulty": reasoning_plan.difficulty,
+                "task_type": reasoning_plan.task_type,
+                "rollouts": reasoning_plan.rollouts,
+                "private_plan_prompted": reasoning_plan.private_plan,
+                "verifier": selected_quality.get("step_verification"),
+                "process_score": selected_quality.get("process_score"),
+            },
+            "cegis": ({"rounds": cegis_rounds, **cegis_result} if cegis_result is not None else None),
             "latency_ms": round(elapsed * 1000.0, 2),
             "ms_per_token": round((elapsed * 1000.0) / num_generated, 2),
             "tokens_per_sec": round(num_generated / max(elapsed, 1e-6), 2),
