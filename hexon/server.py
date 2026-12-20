@@ -389,6 +389,7 @@ class HexonHTTPHandler(BaseHTTPRequestHandler):
                 max_new_tokens=90,
                 temperature=0.0,
                 use_rag=use_rag,
+                reasoning_effort=str(body.get("reasoning_effort", "auto")),
             )
             self._send_json(res)
             return

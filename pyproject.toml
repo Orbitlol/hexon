@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "hexon"
-version = "1.0.0"
-description = "Hexon: Compact Mobile-First AI Language Model (PyTorch + GGUF v3 + TorchScript)"
+version = "4.0.0"
+description = "Hexon 4: Adaptive reasoning and verifiable inference for compact language models"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
